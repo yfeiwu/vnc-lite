@@ -10,6 +10,7 @@
 """
 import argparse
 import getpass
+import os
 import queue
 import socket
 import struct
@@ -754,6 +755,25 @@ def probe(host, port):
         conn.close()
 
 
+def default_password():
+    """获取默认 VNC 密码：环境变量 VNC_PASSWORD > 同目录 .vnc-lite-password 文件。"""
+    env = os.environ.get("VNC_PASSWORD")
+    if env:
+        return env
+    if getattr(sys, "frozen", False):
+        base = os.path.dirname(sys.executable)
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    try:
+        with open(os.path.join(base, ".vnc-lite-password"), encoding="utf-8") as fh:
+            pw = fh.readline().strip()
+        if pw:
+            return pw
+    except OSError:
+        pass
+    return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="vnc_lite - 免费极简 VNC 客户端")
     parser.add_argument("target", nargs="?", help="host[:port]，如 192.168.237.170:5900")
@@ -773,7 +793,7 @@ def main(argv=None):
         probe(host, port)
         return 0
 
-    password = args.password
+    password = args.password or default_password()
     if password is None:
         password = getpass.getpass(f"{host}:{port} 的 VNC 密码: ")
 

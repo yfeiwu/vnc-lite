@@ -39,7 +39,7 @@ git clone https://github.com/yfeiwu/vnc-lite.git
 cd vnc-lite
 python -m pip install -r requirements.txt
 
-# 连接远端 VNC（默认端口 5900），运行后会提示输入密码
+# 连接远端 VNC（默认端口 5900），按“默认密码”规则取值，均未配置时提示输入
 python vnc_lite.py 192.168.1.50:5900
 
 # 直接指定密码
@@ -51,6 +51,8 @@ python vnc_lite.py 192.168.1.50:5900 --probe
 # 校验内置 DES 实现
 python vnc_lite.py --selftest
 ```
+
+**默认密码取值顺序**：`-p/--password` 参数 → 环境变量 `VNC_PASSWORD` → 脚本（或 exe）同目录下的 `.vnc-lite-password` 文件（首行）→ 交互输入。`.vnc-lite-password` 已加入 `.gitignore`，请勿将真实密码提交到仓库。
 
 ### 命令行参数
 
@@ -79,12 +81,9 @@ python vnc_lite.py --selftest
 
 ## 免安装版（单文件 EXE）
 
-目标机器没有 Python 时，可打包为单个 `vnc-lite.exe`（约 18 MB，无需安装 Python 或任何依赖）：
+目标机器没有 Python 时，可按需在本地打包为单个 `vnc-lite.exe`（约 18 MB，无需安装 Python 或任何依赖）。**GitHub Releases 只发布源码与变更说明，不提供预编译 exe**，请按以下命令自行构建（需要一台装有带 tkinter 的 Python 的 Windows 机器）：
 
 ```powershell
-# 方式一：从 GitHub Releases 下载现成的 vnc-lite.exe（若已发布）
-
-# 方式二：本地自行构建（需要一台装有 Python + tkinter 的 Windows 机器）
 .\build.ps1
 # 或指定带 tkinter 的 Python：
 .\build.ps1 -Python C:\Users\you\anaconda3\python.exe
