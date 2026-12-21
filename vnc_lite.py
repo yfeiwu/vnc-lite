@@ -460,8 +460,8 @@ class VNCViewer:
         self.fit_btn = self._make_btn(right, "适应窗口", self._set_fit,
                                       bg=self.ACCENT_BG, fg=self.ACCENT_FG)
         self.fit_btn.pack(side="right", padx=2)
-        self.remote_btn = self._make_btn(right, "窗口适应远程", self._fit_window_to_remote)
-        self.remote_btn.pack(side="right", padx=2)
+        self.desktop_btn = self._make_btn(right, "适应桌面", self._fit_desktop)
+        self.desktop_btn.pack(side="right", padx=2)
 
     def _build_canvas(self):
         tk = self.tk
@@ -582,8 +582,8 @@ class VNCViewer:
                 pass
         return 0, 0, sw, sh
 
-    def _fit_window_to_remote(self):
-        """窗口适应远程桌面：置 100% 缩放并把窗口客户区调整到远程分辨率，超出屏幕时以工作区为上限。"""
+    def _fit_desktop(self):
+        """适应桌面：按远程桌面宽高比调整窗口为合适大小；本机放不下时等比缩小，保持完整画面且不留黑边。"""
         if self.fullscreen:
             self._toggle_fullscreen()
         try:
@@ -594,26 +594,33 @@ class VNCViewer:
             pass
         self.fit_mode = False
         self._style_fit_button(False)
-        self.scale = 1.0
-        self._show_scrollbars(False)
         self.root.update_idletasks()
 
         deco_w = max(0, self.root.winfo_rootx() - self.root.winfo_x())
         deco_h = max(0, self.root.winfo_rooty() - self.root.winfo_y())
         wx, wy, ww, wh = self._work_area()
         bar_h = max(1, self.bar.winfo_height())
-        client_w = min(self.fb_w, max(320, ww - deco_w))
-        client_h = min(self.fb_h + bar_h, max(240, wh - deco_h))
+        margin = 24
+        avail_w = max(320, ww - deco_w - margin * 2)
+        avail_h = max(240, wh - deco_h - bar_h - margin * 2)
+        if self.fb_w <= avail_w and self.fb_h <= avail_h:
+            scale = 1.0
+        else:
+            scale = max(0.05, min(avail_w / self.fb_w, avail_h / self.fb_h))
+        canvas_w = max(1, round(self.fb_w * scale))
+        canvas_h = max(1, round(self.fb_h * scale))
+        client_w = canvas_w
+        client_h = canvas_h + bar_h
         outer_w, outer_h = client_w + deco_w, client_h + deco_h
         x = wx + max(0, (ww - outer_w) // 2)
         y = wy + max(0, (wh - outer_h) // 2)
+        self.scale = scale
+        self._show_scrollbars(False)
+        # 纵向/小分辨率远程桌面可能比默认最小窗口更窄，临时放宽最小尺寸约束以免破坏宽高比
+        self.root.minsize(min(640, client_w), min(420, client_h))
         self.root.geometry(f"{client_w}x{client_h}+{x}+{y}")
         self.root.update_idletasks()
-
-        canvas_w = client_w
-        canvas_h = max(1, client_h - bar_h)
-        self._show_scrollbars(self.fb_w > canvas_w or self.fb_h > canvas_h)
-        self.root.update_idletasks()
+        self.scale = min(canvas_w / self.fb_w, canvas_h / self.fb_h)
         self._redraw()
         self.canvas.xview_moveto(0)
         self.canvas.yview_moveto(0)
