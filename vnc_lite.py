@@ -15,6 +15,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 
 # --------------------------------------------------------------------------
 # 纯 Python DES（VNC 认证使用，仅 8 字节密钥，只取密码前 8 个字符）
@@ -332,42 +333,152 @@ def keysym_of(ev):
 
 
 class VNCViewer:
+    BG = "#f3f4f6"
+    FG = "#111827"
+    MUTED = "#6b7280"
+    ACCENT_BG = "#dbeafe"
+    ACCENT_FG = "#1d4ed8"
+    RED = "#dc2626"
+    GREEN = "#16a34a"
+
+    # 发送指令预设：依次按下修饰键与主键，再逆序释放
+    COMBOS = [
+        ("Ctrl+Alt+Del（任务管理器 / 注销）", [0xFFE3, 0xFFE9, 0xFFFF]),
+        ("Ctrl+Alt+Backspace（重启图形会话）", [0xFFE3, 0xFFE9, 0xFF08]),
+        ("Ctrl+Alt+T（打开终端）", [0xFFE3, 0xFFE9, 0x0074]),
+        ("Ctrl+Alt+L（锁屏）", [0xFFE3, 0xFFE9, 0x006C]),
+        ("Alt+F2（运行命令）", [0xFFE9, 0xFFBF]),
+        ("Super（开始菜单）", [0xFFEB]),
+    ]
+
     def __init__(self, conn):
         import tkinter as tk
         from PIL import Image, ImageTk
 
         self.tk, self.Image, self.ImageTk = tk, Image, ImageTk
         self.conn = conn
-        self.root = tk.Tk()
-        self.root.title(f"vnc-lite - {conn.host}:{conn.port} - {conn.name or 'VNC'}")
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
-
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        vw, vh = min(conn.width, sw - 120), min(conn.height, sh - 160)
-        self.canvas = tk.Canvas(self.root, width=vw, height=vh, bg="black",
-                                highlightthickness=0, takefocus=1)
-        self.canvas.grid(row=0, column=0, sticky="nsew")
-        self.root.rowconfigure(0, weight=1)
-        self.root.columnconfigure(0, weight=1)
-        if conn.width > sw - 120:
-            xs = tk.Scrollbar(self.root, orient="horizontal", command=self.canvas.xview)
-            xs.grid(row=1, column=0, sticky="ew")
-            self.canvas.configure(xscrollcommand=xs.set)
-        if conn.height > sh - 160:
-            ys = tk.Scrollbar(self.root, orient="vertical", command=self.canvas.yview)
-            ys.grid(row=0, column=1, sticky="ns")
-            self.canvas.configure(yscrollcommand=ys.set)
-        self.canvas.configure(scrollregion=(0, 0, conn.width, conn.height))
-
+        self.fb_w, self.fb_h = conn.width, conn.height
+        self._pil = None
         self.photo = None
-        self.image_id = self.canvas.create_image(0, 0, anchor="nw")
+        self.scale = 1.0
+        self.fit_mode = True
+        self.fullscreen = False
+        self.offset_x = self.offset_y = 0
         self.buttons = 0
         self.frames = queue.Queue(maxsize=2)
         self.stop_event = threading.Event()
+        self._redraw_job = None
+        self._font = ("Microsoft YaHei UI", 9) if sys.platform == "win32" else None
+
+        self.root = root = tk.Tk()
+        root.title(f"vnc-lite - {conn.host}:{conn.port} - {conn.name or 'VNC'}")
+        root.configure(bg=self.BG)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        win_w = max(760, min(conn.width, int(sw * 0.82)))
+        win_h = max(520, min(conn.height, int(sh * 0.78)))
+        root.geometry(f"{win_w}x{win_h}+{max(0, (sw - win_w) // 2)}+{max(0, (sh - win_h) // 2)}")
+        root.minsize(640, 420)
+
+        self._build_toolbar()
+        self._build_canvas()
+
+        root.bind("<KeyPress>", lambda e: self._key(e, True))
+        root.bind("<KeyRelease>", lambda e: self._key(e, False))
+        root.bind("<Configure>", self._on_root_configure)
+
+        self.thread = threading.Thread(target=self._reader, daemon=True)
+        self.thread.start()
+        root.after(10, self._poll)
+        self.canvas.focus_set()
+        root.mainloop()
+
+    # ------------------------------------------------------------------ UI
+    def _fk(self):
+        return {"font": self._font} if self._font else {}
+
+    def _make_btn(self, parent, text, command, **kw):
+        opts = dict(text=text, command=command, relief="flat", bd=0,
+                    bg=self.BG, fg=self.FG, activebackground="#e5e7eb",
+                    activeforeground=self.FG, cursor="hand2", padx=8, pady=4,
+                    takefocus=0, highlightthickness=0)
+        if self._font:
+            opts["font"] = self._font
+        opts.update(kw)
+        return self.tk.Button(parent, **opts)
+
+    def _build_toolbar(self):
+        tk = self.tk
+        bar = tk.Frame(self.root, bg=self.BG, height=38, highlightthickness=0)
+        bar.grid(row=0, column=0, columnspan=2, sticky="ew")
+        bar.grid_propagate(False)
+        self.bar = bar
+
+        left = tk.Frame(bar, bg=self.BG)
+        left.pack(side="left", padx=10)
+        self.dot = tk.Label(left, text="●", fg=self.GREEN, bg=self.BG, **self._fk())
+        self.dot.pack(side="left", padx=(0, 6))
+        self.status = tk.Label(
+            left,
+            text=f"已连接 · {self.conn.host}:{self.conn.port} · {self.fb_w}×{self.fb_h}",
+            fg=self.FG, bg=self.BG, **self._fk())
+        self.status.pack(side="left")
+
+        right = tk.Frame(bar, bg=self.BG)
+        right.pack(side="right", padx=6)
+
+        self.close_btn = self._make_btn(right, "关闭", self.close, fg=self.RED)
+        self.close_btn.pack(side="right", padx=(2, 0))
+
+        self.send_btn = tk.Menubutton(
+            right, text="发送指令 ▾", indicatoron=0, relief="flat", bd=0,
+            bg=self.BG, fg=self.FG, activebackground="#e5e7eb",
+            activeforeground=self.FG, cursor="hand2", padx=8, pady=4,
+            takefocus=0, highlightthickness=0, **self._fk())
+        self.menu = tk.Menu(self.send_btn, tearoff=0, **self._fk())
+        for label, keys in self.COMBOS:
+            self.menu.add_command(label=label, command=lambda ks=keys: self._send_combo(ks))
+        self.menu.add_separator()
+        self.menu.add_command(label="F11 切换全屏 / Esc 退出全屏", state="disabled")
+        self.send_btn.configure(menu=self.menu)
+        self.send_btn.pack(side="right", padx=2)
+
+        self.fs_btn = self._make_btn(right, "全屏", self._toggle_fullscreen)
+        self.fs_btn.pack(side="right", padx=2)
+
+        self.max_btn = self._make_btn(right, "最大化", self._toggle_maximize)
+        self.max_btn.pack(side="right", padx=2)
+
+        self._make_btn(right, "＋", lambda: self._zoom(1.25)).pack(side="right", padx=1)
+        self.zoom_label = tk.Label(right, text="100%", width=5, bg=self.BG,
+                                   fg=self.MUTED, cursor="hand2", **self._fk())
+        self.zoom_label.pack(side="right")
+        self.zoom_label.bind("<Button-1>", self._zoom_reset)
+        self._make_btn(right, "－", lambda: self._zoom(0.8)).pack(side="right", padx=1)
+        self.fit_btn = self._make_btn(right, "适应窗口", self._set_fit,
+                                      bg=self.ACCENT_BG, fg=self.ACCENT_FG)
+        self.fit_btn.pack(side="right", padx=2)
+
+    def _build_canvas(self):
+        tk = self.tk
+        self.canvas = tk.Canvas(self.root, bg="black", highlightthickness=0, takefocus=1)
+        self.canvas.grid(row=1, column=0, sticky="nsew")
+        self.root.rowconfigure(1, weight=1)
+        self.root.columnconfigure(0, weight=1)
+
+        self.vscroll = tk.Scrollbar(self.root, orient="vertical", command=self.canvas.yview)
+        self.vscroll.grid(row=1, column=1, sticky="ns")
+        self.hscroll = tk.Scrollbar(self.root, orient="horizontal", command=self.canvas.xview)
+        self.hscroll.grid(row=2, column=0, sticky="ew")
+        self.canvas.configure(yscrollcommand=self.vscroll.set, xscrollcommand=self.hscroll.set)
+        self.vscroll.grid_remove()
+        self.hscroll.grid_remove()
+
+        self.image_id = self.canvas.create_image(0, 0, anchor="nw")
 
         c = self.canvas
-        c.bind("<KeyPress>", lambda e: self._key(e, True))
-        c.bind("<KeyRelease>", lambda e: self._key(e, False))
+        c.bind("<Configure>", self._on_canvas_configure)
         c.bind("<Motion>", self._pointer)
         c.bind("<ButtonPress-1>", lambda e: self._button(e, 1, True))
         c.bind("<ButtonRelease-1>", lambda e: self._button(e, 1, False))
@@ -378,24 +489,23 @@ class VNCViewer:
         c.bind("<MouseWheel>", self._wheel)
         c.bind("<Button-4>", lambda e: self._send_wheel(e, 8))
         c.bind("<Button-5>", lambda e: self._send_wheel(e, 16))
-        c.bind("<FocusIn>", lambda e: None)
-        c.focus_set()
 
-        self.thread = threading.Thread(target=self._reader, daemon=True)
-        self.thread.start()
-        self.root.after(10, self._poll)
-        self.root.mainloop()
-
+    # -------------------------------------------------------------- 状态与重绘
     def _reader(self):
         try:
             self.conn.loop(self.frames, self.stop_event)
-        except Exception as exc:  # 网络中断/协议错误
+        except Exception as exc:  # 网络中断 / 协议错误
             if not self.stop_event.is_set():
-                self.error = exc
                 try:
-                    self.root.after(0, lambda: self.root.title(f"vnc-lite - 已断开: {exc}"))
+                    self.root.after(0, lambda: self._on_disconnect(exc))
                 except Exception:
                     pass
+
+    def _on_disconnect(self, exc):
+        if self.stop_event.is_set():
+            return
+        self.dot.configure(fg=self.RED)
+        self.status.configure(text=f"已断开 · {exc}")
 
     def _poll(self):
         if self.stop_event.is_set():
@@ -405,16 +515,165 @@ class VNCViewer:
         except queue.Empty:
             fb = None
         if fb is not None:
-            img = self.Image.frombytes("RGB", (self.conn.width, self.conn.height), fb, "raw", "RGBX")
-            self.photo = self.ImageTk.PhotoImage(img)
-            self.canvas.itemconfigure(self.image_id, image=self.photo)
+            self._pil = self.Image.frombytes(
+                "RGB", (self.fb_w, self.fb_h), fb, "raw", "RGBX")
+            self._redraw()
         self.root.after(15, self._poll)
 
-    # 坐标换算（考虑滚动）
+    def _on_canvas_configure(self, _ev=None):
+        if self.fit_mode and self._pil is not None:
+            if self._redraw_job is not None:
+                self.root.after_cancel(self._redraw_job)
+            self._redraw_job = self.root.after(25, self._redraw_safe)
+
+    def _redraw_safe(self):
+        self._redraw_job = None
+        self._redraw()
+
+    def _redraw(self):
+        if self._pil is None:
+            return
+        w, h = self.fb_w, self.fb_h
+        if self.fit_mode:
+            cw = max(1, self.canvas.winfo_width())
+            ch = max(1, self.canvas.winfo_height())
+            self.scale = min(cw / w, ch / h)
+            dw, dh = max(1, round(w * self.scale)), max(1, round(h * self.scale))
+            self.offset_x = (cw - dw) // 2
+            self.offset_y = (ch - dh) // 2
+            self.canvas.configure(scrollregion=(0, 0, cw, ch))
+        else:
+            dw, dh = max(1, round(w * self.scale)), max(1, round(h * self.scale))
+            self.offset_x = self.offset_y = 0
+            self.canvas.configure(scrollregion=(0, 0, dw, dh))
+
+        img = self._pil if (dw, dh) == (w, h) else self._pil.resize((dw, dh), self.Image.BILINEAR)
+        self.photo = self.ImageTk.PhotoImage(img)
+        self.canvas.itemconfigure(self.image_id, image=self.photo)
+        self.canvas.coords(self.image_id, self.offset_x, self.offset_y)
+        self.zoom_label.configure(text=f"{round(self.scale * 100)}%")
+
+    # -------------------------------------------------------------- 工具栏动作
+    def _style_fit_button(self, active):
+        self.fit_btn.configure(bg=self.ACCENT_BG if active else self.BG,
+                               fg=self.ACCENT_FG if active else self.FG)
+
+    def _show_scrollbars(self, show):
+        if show:
+            self.vscroll.grid()
+            self.hscroll.grid()
+        else:
+            self.vscroll.grid_remove()
+            self.hscroll.grid_remove()
+
+    def _set_fit(self):
+        self.fit_mode = True
+        self._style_fit_button(True)
+        self._show_scrollbars(False)
+        self.canvas.xview_moveto(0)
+        self.canvas.yview_moveto(0)
+        self._redraw()
+        self.canvas.focus_set()
+
+    def _zoom(self, factor):
+        if self._pil is None:
+            return
+        cw = max(1, self.canvas.winfo_width())
+        ch = max(1, self.canvas.winfo_height())
+        cx = (self.canvas.canvasx(cw / 2) - self.offset_x) / self.scale
+        cy = (self.canvas.canvasy(ch / 2) - self.offset_y) / self.scale
+        self.fit_mode = False
+        self._style_fit_button(False)
+        self.scale = max(0.2, min(4.0, self.scale * factor))
+        self._show_scrollbars(True)
+        self._redraw()
+        self.root.update_idletasks()
+        dw = max(1, self.fb_w * self.scale)
+        dh = max(1, self.fb_h * self.scale)
+        self.canvas.xview_moveto(max(0.0, (cx * self.scale - self.canvas.winfo_width() / 2) / dw))
+        self.canvas.yview_moveto(max(0.0, (cy * self.scale - self.canvas.winfo_height() / 2) / dh))
+        self.canvas.focus_set()
+
+    def _zoom_reset(self, _ev=None):
+        if self._pil is None:
+            return
+        self.fit_mode = False
+        self._style_fit_button(False)
+        self.scale = 1.0
+        self._show_scrollbars(True)
+        self._redraw()
+        self.canvas.xview_moveto(0)
+        self.canvas.yview_moveto(0)
+        self.canvas.focus_set()
+
+    def _toggle_maximize(self):
+        try:
+            if self.root.state() == "zoomed":
+                self.root.state("normal")
+                self.max_btn.configure(text="最大化")
+            else:
+                self.root.state("zoomed")
+                self.max_btn.configure(text="还原")
+        except Exception:
+            pass
+        self.canvas.focus_set()
+
+    def _toggle_fullscreen(self):
+        self.fullscreen = not self.fullscreen
+        try:
+            self.root.attributes("-fullscreen", self.fullscreen)
+        except Exception:
+            pass
+        if self.fullscreen:
+            self.bar.grid_remove()
+            self.fs_btn.configure(text="退出全屏")
+        else:
+            self.bar.grid()
+            self.fs_btn.configure(text="全屏")
+        self.canvas.focus_set()
+
+    def _on_root_configure(self, ev):
+        if ev.widget is not self.root:
+            return
+        try:
+            zoomed = self.root.state() == "zoomed"
+        except Exception:
+            zoomed = False
+        want = "还原" if zoomed else "最大化"
+        if self.max_btn.cget("text") != want:
+            self.max_btn.configure(text=want)
+
+    def _send_combo(self, keysyms):
+        try:
+            for k in keysyms:
+                self.conn.key(k, True)
+                time.sleep(0.03)
+            for k in reversed(keysyms):
+                self.conn.key(k, False)
+                time.sleep(0.02)
+        except OSError:
+            pass
+        self.canvas.focus_set()
+
+    # -------------------------------------------------------------- 输入转发
     def _pos(self, ev):
-        return int(self.canvas.canvasx(ev.x)), int(self.canvas.canvasy(ev.y))
+        cx = self.canvas.canvasx(ev.x)
+        cy = self.canvas.canvasy(ev.y)
+        fx = int((cx - self.offset_x) / self.scale)
+        fy = int((cy - self.offset_y) / self.scale)
+        fx = 0 if fx < 0 else (self.fb_w - 1 if fx >= self.fb_w else fx)
+        fy = 0 if fy < 0 else (self.fb_h - 1 if fy >= self.fb_h else fy)
+        return fx, fy
 
     def _key(self, ev, down):
+        if ev.keysym == "F11":
+            if down:
+                self._toggle_fullscreen()
+            return
+        if self.fullscreen and ev.keysym == "Escape":
+            if down:
+                self._toggle_fullscreen()
+            return
         ks = keysym_of(ev)
         if ks is not None:
             try:
@@ -430,6 +689,7 @@ class VNCViewer:
             pass
 
     def _button(self, ev, bit, down):
+        self.canvas.focus_set()
         x, y = self._pos(ev)
         if down:
             self.buttons |= bit
