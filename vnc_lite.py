@@ -460,6 +460,8 @@ class VNCViewer:
         self.fit_btn = self._make_btn(right, "适应窗口", self._set_fit,
                                       bg=self.ACCENT_BG, fg=self.ACCENT_FG)
         self.fit_btn.pack(side="right", padx=2)
+        self.remote_btn = self._make_btn(right, "窗口适应远程", self._fit_window_to_remote)
+        self.remote_btn.pack(side="right", padx=2)
 
     def _build_canvas(self):
         tk = self.tk
@@ -566,6 +568,56 @@ class VNCViewer:
         else:
             self.vscroll.grid_remove()
             self.hscroll.grid_remove()
+
+    def _work_area(self):
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+                rect = wintypes.RECT()
+                if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):
+                    return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+            except Exception:
+                pass
+        return 0, 0, sw, sh
+
+    def _fit_window_to_remote(self):
+        """窗口适应远程桌面：置 100% 缩放并把窗口客户区调整到远程分辨率，超出屏幕时以工作区为上限。"""
+        if self.fullscreen:
+            self._toggle_fullscreen()
+        try:
+            if self.root.state() == "zoomed":
+                self.root.state("normal")
+                self.max_btn.configure(text="最大化")
+        except Exception:
+            pass
+        self.fit_mode = False
+        self._style_fit_button(False)
+        self.scale = 1.0
+        self._show_scrollbars(False)
+        self.root.update_idletasks()
+
+        deco_w = max(0, self.root.winfo_rootx() - self.root.winfo_x())
+        deco_h = max(0, self.root.winfo_rooty() - self.root.winfo_y())
+        wx, wy, ww, wh = self._work_area()
+        bar_h = max(1, self.bar.winfo_height())
+        client_w = min(self.fb_w, max(320, ww - deco_w))
+        client_h = min(self.fb_h + bar_h, max(240, wh - deco_h))
+        outer_w, outer_h = client_w + deco_w, client_h + deco_h
+        x = wx + max(0, (ww - outer_w) // 2)
+        y = wy + max(0, (wh - outer_h) // 2)
+        self.root.geometry(f"{client_w}x{client_h}+{x}+{y}")
+        self.root.update_idletasks()
+
+        canvas_w = client_w
+        canvas_h = max(1, client_h - bar_h)
+        self._show_scrollbars(self.fb_w > canvas_w or self.fb_h > canvas_h)
+        self.root.update_idletasks()
+        self._redraw()
+        self.canvas.xview_moveto(0)
+        self.canvas.yview_moveto(0)
+        self.canvas.focus_set()
 
     def _set_fit(self):
         self.fit_mode = True
