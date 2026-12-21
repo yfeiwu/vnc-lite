@@ -321,6 +321,24 @@ _KEYSYM = {
 }
 for _i in range(1, 13):
     _KEYSYM[f"F{_i}"] = 0xFFBD + _i
+for _i in range(10):
+    _KEYSYM[f"KP_{_i}"] = 0xFFB0 + _i
+_KEYSYM.update({
+    "KP_Enter": 0xFF8D, "KP_Multiply": 0xFFAA, "KP_Add": 0xFFAB,
+    "KP_Separator": 0xFFAC, "KP_Subtract": 0xFFAD, "KP_Decimal": 0xFFAE,
+    "KP_Divide": 0xFFAF, "KP_Begin": 0xFF9C, "KP_Equal": 0xFFBD,
+})
+
+
+def disable_local_ime():
+    """Windows 下关闭本进程的输入法上下文，按键原样透传给远程（中文输入交由远程桌面自己的输入法）。"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.imm32.ImmDisableIME(0)
+    except Exception:
+        pass
 
 
 def keysym_of(ev):
@@ -366,11 +384,13 @@ class VNCViewer:
         self.fullscreen = False
         self.offset_x = self.offset_y = 0
         self.buttons = 0
+        self._pressed_keys = set()
         self.frames = queue.Queue(maxsize=2)
         self.stop_event = threading.Event()
         self._redraw_job = None
         self._font = ("Microsoft YaHei UI", 9) if sys.platform == "win32" else None
 
+        disable_local_ime()
         self.root = root = tk.Tk()
         root.title(f"vnc-lite - {conn.host}:{conn.port} - {conn.name or 'VNC'}")
         root.configure(bg=self.BG)
@@ -385,8 +405,9 @@ class VNCViewer:
         self._build_toolbar()
         self._build_canvas()
 
-        root.bind("<KeyPress>", lambda e: self._key(e, True))
-        root.bind("<KeyRelease>", lambda e: self._key(e, False))
+        root.bind_all("<KeyPress>", lambda e: self._key(e, True))
+        root.bind_all("<KeyRelease>", lambda e: self._key(e, False))
+        root.bind("<FocusOut>", self._on_focus_out)
         root.bind("<Configure>", self._on_root_configure)
 
         self.thread = threading.Thread(target=self._reader, daemon=True)
@@ -736,10 +757,27 @@ class VNCViewer:
             return
         ks = keysym_of(ev)
         if ks is not None:
+            if down:
+                self._pressed_keys.add(ks)
+            else:
+                self._pressed_keys.discard(ks)
             try:
                 self.conn.key(ks, down)
             except OSError:
                 pass
+
+    def _on_focus_out(self, ev):
+        # 窗口失去焦点时释放仍按下的键，避免远程残留 Shift/Ctrl 等修饰键导致无法输入
+        if ev.widget is self.root:
+            self._release_all_keys()
+
+    def _release_all_keys(self):
+        for ks in list(self._pressed_keys):
+            try:
+                self.conn.key(ks, False)
+            except OSError:
+                pass
+        self._pressed_keys.clear()
 
     def _pointer(self, ev):
         x, y = self._pos(ev)
