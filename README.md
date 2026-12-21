@@ -1,0 +1,135 @@
+# vnc-lite
+
+一个零授权费用的轻量级 VNC 客户端：纯 Python 实现 RFB 3.7 / 3.8 协议与 VNC 密码认证（内置 DES），tkinter 显示画面。
+
+面向的场景很具体：**Windows 远程连接银河麒麟等 Linux 桌面的旧版 VNC 服务（如 GNOME vino）**，不想为商业 VNC 订阅付费时，装个 Python 就能用。
+
+## 特性
+
+- 纯 Python 实现 **RFB 3.7 / 3.8** 握手，内置 DES 完成 VNC 密码认证，无外部加密库依赖
+- 支持安全类型 `2 (VNC password)`，兼容仅提供 legacy 认证的 vino 服务
+- 支持 `Raw` 与 `CopyRect` 编码，客户端主动协商 32bpp RGBX 像素格式
+- 完整输入：键盘（ASCII 字符、功能键、方向键、修饰键）、鼠标按键、滚轮
+- 画面自适应窗口，超出屏幕时带滚动条
+- 单个脚本文件，无安装、无账号、无遥测
+
+## 已知局限
+
+| 限制 | 说明 |
+|---|---|
+| 仅 VNC 密码认证 | 不支持 Tight / VeNCrypt / TLS（安全类型 16/18/19）；若服务端只开 TLS 需改配置 |
+| 仅 Raw / CopyRect | 未实现 ZRLE / Tight 压缩，带宽占用较高，适合局域网；高动态画面可能卡顿 |
+| 密码上限 8 字符 | RFB VNC 认证协议本身限制，仅 ASCII |
+| 无剪贴板 / 文件传输 / 音频 | 纯画面与输入转发 |
+
+## 环境要求
+
+- Python 3.9+
+- `tkinter`（标准库组件，部分精简发行版未自带）
+- Pillow（仅用于把帧缓冲转成 Tk 图像）
+
+> Windows 上若默认 `python` 缺少 `tkinter`（常见于精简版 / 嵌入式发行版），请改用带 Tk 的 Python（如 Anaconda 的 `python.exe`）。
+
+## 安装与使用
+
+```bash
+git clone https://github.com/yfeiwu/vnc-lite.git
+cd vnc-lite
+python -m pip install -r requirements.txt
+
+# 连接远端 VNC（默认端口 5900），运行后会提示输入密码
+python vnc_lite.py 192.168.1.50:5900
+
+# 直接指定密码
+python vnc_lite.py 192.168.1.50:5900 -p Kylin123
+
+# 仅探测服务：协议版本与认证方式
+python vnc_lite.py 192.168.1.50:5900 --probe
+
+# 校验内置 DES 实现
+python vnc_lite.py --selftest
+```
+
+### 命令行参数
+
+| 参数 | 说明 |
+|---|---|
+| `target` | `host[:port]`，默认端口 5900，也接受 `host::port` 写法 |
+| `-p, --password` | VNC 密码（最多 8 个 ASCII 字符），省略时交互输入 |
+| `--probe` | 只建立握手探测认证方式后退出，不进入界面 |
+| `--selftest` | 用 DES 标准测试向量校验内置实现 |
+
+## 服务端配置（以银河麒麟 V10 自带 vino 为例）
+
+麒麟「设置 → 系统 → 远程桌面」开启后，建议用命令行统一配置并重启服务：
+
+```bash
+gsettings set org.gnome.vino enabled true
+gsettings set org.gnome.vino authentication-methods "['vnc']"
+gsettings set org.gnome.vino require-encryption false
+gsettings set org.gnome.vino prompt-enabled false
+gsettings set org.gnome.vino view-only false
+gsettings set org.gnome.vino vnc-password "$(echo -n 'Kylin123' | base64)"
+
+# 校验密码已写入
+gsettings get org.gnome.vino vnc-password | tr -d "'" | base64 -d; echo
+
+# 重启 vino-server
+pkill vino-server; sleep 1
+/usr/lib/vino/vino-server >/dev/null 2>&1 &
+```
+
+要点：
+
+- 密码必须 **不超过 8 个 ASCII 字符**，否则 VNC 认证（DES 取前 8 字节）必然失败
+- 关闭 `prompt-enabled`，避免连接时本机弹出确认框无人点击导致超时
+- 防火墙放行 `5900/tcp`
+- 麒麟自带的 vino 共享**当前已登录的桌面会话**，本机需保持登录
+
+## 工作原理
+
+```
+TCP 5900
+  → 服务端发版本号 (RFB 003.007/003.008)
+  → 协商安全类型：优先 2 (VNC password)
+  → 16 字节 challenge → 内置 DES 加密应答 → SecurityResult
+  → ClientInit(shared=1) → ServerInit(宽/高/像素格式/桌面名)
+  → SetPixelFormat(32bpp little-endian RGBX) + SetEncodings(Raw, CopyRect)
+  → 循环：FramebufferUpdateRequest ↔ FramebufferUpdate
+  → bytearray 帧缓冲 → Pillow(Image.frombytes "RGBX") → Tk PhotoImage
+```
+
+输入事件按 RFB 协议编码为 `KeyEvent`（X11 keysym）与 `PointerEvent`（按键掩码 + 坐标）发回服务端。
+
+## 项目结构
+
+```
+vnc-lite/
+├── vnc_lite.py       # 全部实现：内置 DES、RFB 客户端、tkinter 界面
+├── requirements.txt  # Pillow
+├── LICENSE           # MIT
+└── README.md
+```
+
+## 验证状态
+
+- `--selftest`：DES 标准向量 `133457799BBCDFF1 / 0123456789ABCDEF → 85E813540F0AB405` 通过
+- `--probe`：对银河麒麟 V10 vino 服务实测返回 `RFB 003.007`，认证方式 `18(TLS), 2(VNC password)`
+- 认证链路：错误密码时服务端正确返回认证失败，说明握手与 DES 应答编码正确
+- 画面渲染与输入：已实现，待真实密码环境下进一步验证；欢迎提交 issue 反馈
+
+## 安全提示
+
+- VNC 密码认证为旧式 DES 挑战应答，强度有限，仅建议在可信局域网或经由 SSH 隧道使用
+- 请仅远程管理你本人所有或已获授权的设备，并遵守所在单位的网络安全管理制度
+- 本项目不提供任何绕过认证的能力
+
+## License
+
+[MIT](LICENSE)
+
+---
+
+### English summary
+
+`vnc-lite` is a dependency-light VNC viewer written in pure Python. It implements the RFB 3.7/3.8 handshake, VNC password authentication with a built-in DES implementation, and Raw/CopyRect encodings rendered through tkinter + Pillow. It is designed for connecting from Windows to legacy VNC servers such as GNOME vino on Kylin Linux, without paid software. Tested on Python 3.13 (Anaconda) against Kylin V10's vino (`RFB 003.007`, security types 18 and 2).
