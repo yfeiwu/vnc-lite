@@ -3,13 +3,16 @@
 
 依赖：Python 3.9+、tkinter、Pillow
 用法：
-    python vnc_lite.py 192.168.237.170:5900
+    python vnc_lite.py                                   # 启动登录界面（记住登录信息，可一键登录）
+    python vnc_lite.py 192.168.237.170:5900              # 直接连接（命令行方式）
     python vnc_lite.py 192.168.237.170:5900 -p Kylin123
     python vnc_lite.py 192.168.237.170:5900 --probe     # 只探测服务与认证方式
     python vnc_lite.py --selftest                        # 校验内置 DES
 """
 import argparse
+import base64
 import getpass
+import json
 import os
 import queue
 import socket
@@ -871,9 +874,408 @@ def default_password():
     return None
 
 
+# --------------------------------------------------------------------------
+# 登录界面与已保存的连接
+# --------------------------------------------------------------------------
+def config_path():
+    """已保存连接的配置文件路径，可用环境变量 VNC_LITE_CONFIG 覆盖。"""
+    return os.environ.get("VNC_LITE_CONFIG") or os.path.join(os.path.expanduser("~"), ".vnc-lite.json")
+
+
+def load_profiles():
+    """读取已保存的连接。密码仅做 Base64 编码（不是加密），请勿在共享电脑上保存密码。"""
+    try:
+        with open(config_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    items = data.get("profiles", []) if isinstance(data, dict) else []
+    profiles = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        host = str(item.get("host", "")).strip()
+        if not host:
+            continue
+        try:
+            port = int(item.get("port", 5900))
+        except (TypeError, ValueError):
+            port = 5900
+        password = ""
+        raw = item.get("password")
+        if isinstance(raw, str) and raw:
+            try:
+                password = base64.b64decode(raw.encode("ascii")).decode("utf-8", "ignore")
+            except Exception:
+                password = ""
+        profiles.append({"host": host, "port": port, "password": password})
+    return profiles
+
+
+def save_profiles(profiles):
+    path = config_path()
+    payload = {
+        "version": 1,
+        "profiles": [
+            {
+                "host": p["host"],
+                "port": p["port"],
+                "password": base64.b64encode(p["password"].encode("utf-8")).decode("ascii")
+                if p.get("password") else "",
+            }
+            for p in profiles[:20]
+        ],
+    }
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def remember_profile(host, port, password):
+    profiles = [p for p in load_profiles() if not (p["host"] == host and p["port"] == port)]
+    profiles.insert(0, {"host": host, "port": port, "password": password or ""})
+    save_profiles(profiles)
+
+
+def forget_profile(host, port):
+    save_profiles([p for p in load_profiles() if not (p["host"] == host and p["port"] == port)])
+
+
+class LoginWindow:
+    """启动登录界面：输入主机/IP、端口与密码登录；勾选“记住登录信息”后下次可一键登录。"""
+
+    BG = "#f3f4f6"
+    CARD = "#ffffff"
+    FG = "#111827"
+    MUTED = "#6b7280"
+    BORDER = "#e5e7eb"
+    INPUT_BORDER = "#d1d5db"
+    ACCENT_BG = "#1d4ed8"
+    ACCENT_FG = "#ffffff"
+    ACCENT_ACTIVE = "#1e40af"
+    RED = "#dc2626"
+    WARN = "#b45309"
+
+    def __init__(self):
+        import tkinter as tk
+
+        self.tk = tk
+        self.conn = None
+        self._busy = False
+        self._queue = queue.Queue()
+        if sys.platform == "win32":
+            self._font = ("Microsoft YaHei UI", 9)
+            self._font_small = ("Microsoft YaHei UI", 8)
+            self._font_bold = ("Microsoft YaHei UI", 10, "bold")
+            self._font_title = ("Microsoft YaHei UI", 16, "bold")
+        else:
+            self._font = self._font_small = self._font_bold = self._font_title = "TkDefaultFont"
+
+        root = self.root = tk.Tk()
+        root.title("vnc-lite - 登录")
+        root.configure(bg=self.BG)
+        root.resizable(False, False)
+        root.protocol("WM_DELETE_WINDOW", self._cancel)
+        root.bind("<Escape>", lambda e: self._cancel())
+
+        self.host_var = tk.StringVar()
+        self.port_var = tk.StringVar(value="5900")
+        self.pw_var = tk.StringVar()
+        self.remember_var = tk.BooleanVar(value=True)
+        self.status_var = tk.StringVar(value="")
+
+        wrap = tk.Frame(root, bg=self.BG, padx=20, pady=16)
+        wrap.pack(fill="both", expand=True)
+
+        # 标题区
+        head = tk.Frame(wrap, bg=self.BG)
+        head.pack(fill="x", pady=(0, 12))
+        tk.Label(head, text="vnc-lite", bg=self.BG, fg=self.FG, font=self._font_title).pack(anchor="w")
+        tk.Label(head, text="轻量 VNC 客户端 · 输入主机与密码登录，或点击已保存的连接一键登录",
+                 bg=self.BG, fg=self.MUTED, font=self._font).pack(anchor="w", pady=(2, 0))
+
+        # 登录表单
+        card = tk.Frame(wrap, bg=self.CARD, highlightbackground=self.BORDER,
+                        highlightthickness=1, padx=16, pady=14)
+        card.pack(fill="x")
+        card.columnconfigure(1, weight=1)
+
+        tk.Label(card, text="主机 / IP", bg=self.CARD, fg=self.FG, font=self._font,
+                 width=9, anchor="w").grid(row=0, column=0, sticky="w", pady=(0, 8))
+        self.host_entry = tk.Entry(card, textvariable=self.host_var, font=self._font,
+                                   relief="flat", highlightthickness=1,
+                                   highlightbackground=self.INPUT_BORDER, highlightcolor=self.ACCENT_BG,
+                                   bg="#ffffff", fg=self.FG, insertbackground=self.FG)
+        self.host_entry.grid(row=0, column=1, sticky="ew", pady=(0, 8), padx=(0, 10), ipady=3)
+        tk.Label(card, text="端口", bg=self.CARD, fg=self.MUTED, font=self._font).grid(
+            row=0, column=2, sticky="w", pady=(0, 8), padx=(0, 6))
+        self.port_entry = tk.Entry(card, textvariable=self.port_var, font=self._font, width=6,
+                                   relief="flat", highlightthickness=1,
+                                   highlightbackground=self.INPUT_BORDER, highlightcolor=self.ACCENT_BG,
+                                   bg="#ffffff", fg=self.FG, insertbackground=self.FG)
+        self.port_entry.grid(row=0, column=3, sticky="w", pady=(0, 8), ipady=3)
+
+        tk.Label(card, text="密    码", bg=self.CARD, fg=self.FG, font=self._font,
+                 width=9, anchor="w").grid(row=1, column=0, sticky="w", pady=(0, 4))
+        self.pw_entry = tk.Entry(card, textvariable=self.pw_var, font=self._font, show="•",
+                                 relief="flat", highlightthickness=1,
+                                 highlightbackground=self.INPUT_BORDER, highlightcolor=self.ACCENT_BG,
+                                 bg="#ffffff", fg=self.FG, insertbackground=self.FG)
+        self.pw_entry.grid(row=1, column=1, sticky="ew", pady=(0, 4), padx=(0, 6), ipady=3)
+        self.show_btn = tk.Button(card, text="显示", command=self._toggle_password, relief="flat", bd=0,
+                                  bg=self.CARD, fg=self.MUTED, activebackground=self.BG,
+                                  activeforeground=self.FG, cursor="hand2", padx=8, pady=3,
+                                  takefocus=0, highlightthickness=0, font=self._font)
+        self.show_btn.grid(row=1, column=2, columnspan=2, sticky="w", pady=(0, 4))
+
+        tk.Label(card, text="VNC 密码最多 8 位 ASCII 字符（协议限制）；主机栏也可直接输入 192.168.1.50:5900",
+                 bg=self.CARD, fg=self.MUTED, font=self._font_small).grid(
+            row=2, column=0, columnspan=4, sticky="w", pady=(0, 6))
+
+        tk.Checkbutton(card, text="记住登录信息（本机保存，下次一键登录）", variable=self.remember_var,
+                       bg=self.CARD, activebackground=self.CARD, fg=self.FG, selectcolor=self.CARD,
+                       font=self._font, highlightthickness=0, bd=0, anchor="w", cursor="hand2",
+                       takefocus=0).grid(row=3, column=0, columnspan=4, sticky="w", pady=(0, 12))
+
+        actions = tk.Frame(card, bg=self.CARD)
+        actions.grid(row=4, column=0, columnspan=4, sticky="ew")
+        self.connect_btn = tk.Button(actions, text="连接", command=self._connect, relief="flat", bd=0,
+                                     bg=self.ACCENT_BG, fg=self.ACCENT_FG, activebackground=self.ACCENT_ACTIVE,
+                                     activeforeground=self.ACCENT_FG, disabledforeground="#bfdbfe",
+                                     cursor="hand2", padx=24, pady=6, font=self._font_bold,
+                                     takefocus=0, highlightthickness=0)
+        self.connect_btn.pack(side="left")
+        self.status_label = tk.Label(actions, textvariable=self.status_var, bg=self.CARD, fg=self.MUTED,
+                                     font=self._font, anchor="w", justify="left", wraplength=330)
+        self.status_label.pack(side="left", padx=(12, 0))
+
+        # 已保存的连接
+        saved_head = tk.Frame(wrap, bg=self.BG)
+        saved_head.pack(fill="x", pady=(14, 4))
+        tk.Label(saved_head, text="已保存的连接", bg=self.BG, fg=self.FG, font=self._font_bold).pack(side="left")
+        tk.Label(saved_head, text="点击「连接」或双击一键登录", bg=self.BG, fg=self.MUTED,
+                 font=self._font_small).pack(side="right")
+
+        self.saved_frame = tk.Frame(wrap, bg=self.BG)
+        self.saved_frame.pack(fill="x")
+
+        for entry in (self.host_entry, self.port_entry, self.pw_entry):
+            entry.bind("<Return>", lambda e: self._connect())
+
+        profiles = load_profiles()
+        if profiles:
+            first = profiles[0]
+            self.host_var.set(first["host"])
+            self.port_var.set(str(first["port"]))
+            self.pw_var.set(first["password"])
+        else:
+            self.pw_var.set(default_password() or "")
+
+        self._refresh_saved()
+        self._autosize(center=True)
+        (self.host_entry if not self.host_var.get() else self.pw_entry).focus_set()
+        root.mainloop()
+
+    # ------------------------------------------------------------------ 基础
+    def _cancel(self):
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _toggle_password(self):
+        hidden = bool(self.pw_entry.cget("show"))
+        self.pw_entry.configure(show="" if hidden else "•")
+        self.show_btn.configure(text="隐藏" if hidden else "显示")
+
+    def _set_status(self, text, error=False):
+        self.status_var.set(text)
+        self.status_label.configure(fg=self.RED if error else self.MUTED)
+
+    def _autosize(self, center=False):
+        self.root.update_idletasks()
+        width = 560
+        height = max(320, self.root.winfo_reqheight())
+        if center:
+            x = max(0, (self.root.winfo_screenwidth() - width) // 2)
+            y = max(0, (self.root.winfo_screenheight() - height) // 2)
+            self.root.geometry(f"{width}x{height}+{x}+{y}")
+        else:
+            self.root.geometry(f"{width}x{height}")
+
+    # ------------------------------------------------------------ 已保存连接
+    def _refresh_saved(self):
+        for child in self.saved_frame.winfo_children():
+            child.destroy()
+        profiles = load_profiles()
+        if not profiles:
+            self.tk.Label(self.saved_frame,
+                          text="暂无已保存的连接。勾选「记住登录信息」并成功登录后，会自动保存在这里。",
+                          bg=self.BG, fg=self.MUTED, font=self._font_small, anchor="w").pack(fill="x", pady=4)
+            return
+        for profile in profiles[:8]:
+            self._build_saved_row(profile)
+
+    def _build_saved_row(self, profile):
+        tk = self.tk
+        row = tk.Frame(self.saved_frame, bg=self.CARD, highlightbackground=self.BORDER,
+                       highlightthickness=1, padx=10, pady=6)
+        row.pack(fill="x", pady=3)
+        addr = tk.Label(row, text=f"{profile['host']}:{profile['port']}", bg=self.CARD, fg=self.FG,
+                        font=self._font_bold)
+        addr.pack(side="left")
+        has_pw = bool(profile["password"])
+        tag = tk.Label(row, text="已保存密码" if has_pw else "需输入密码", bg=self.CARD,
+                       fg=self.MUTED if has_pw else self.WARN, font=self._font_small)
+        tag.pack(side="left", padx=(10, 0))
+
+        del_btn = tk.Button(row, text="删除", command=lambda p=profile: self._delete_profile(p),
+                            relief="flat", bd=0, bg=self.CARD, fg=self.MUTED, activebackground="#fee2e2",
+                            activeforeground=self.RED, cursor="hand2", padx=8, pady=2,
+                            takefocus=0, highlightthickness=0, font=self._font)
+        del_btn.pack(side="right")
+        conn_btn = tk.Button(row, text="连接", command=lambda p=profile: self._quick_connect(p),
+                             relief="flat", bd=0, bg=self.ACCENT_BG, fg=self.ACCENT_FG,
+                             activebackground=self.ACCENT_ACTIVE, activeforeground=self.ACCENT_FG,
+                             cursor="hand2", padx=12, pady=2, takefocus=0, highlightthickness=0,
+                             font=self._font)
+        conn_btn.pack(side="right", padx=(0, 6))
+        for widget in (row, addr, tag):
+            widget.bind("<Double-Button-1>", lambda e, p=profile: self._quick_connect(p))
+
+    def _delete_profile(self, profile):
+        forget_profile(profile["host"], profile["port"])
+        self._set_status(f"已删除保存的连接 {profile['host']}:{profile['port']}")
+        self._refresh_saved()
+        self._autosize()
+
+    def _quick_connect(self, profile):
+        if self._busy:
+            return
+        self.host_var.set(profile["host"])
+        self.port_var.set(str(profile["port"]))
+        self.pw_var.set(profile["password"])
+        if not profile["password"]:
+            self._set_status("该连接未保存密码，请输入密码后点击「连接」")
+            self.pw_entry.focus_set()
+            return
+        self._start(profile["host"], profile["port"], profile["password"])
+
+    # -------------------------------------------------------------- 连接流程
+    def _connect(self):
+        if self._busy:
+            return
+        raw = self.host_var.get().strip().replace(" ", "")
+        if "://" in raw:
+            raw = raw.split("://", 1)[1]
+        raw = raw.rstrip("/")
+        if not raw:
+            self._set_status("请输入主机或 IP 地址", error=True)
+            self.host_entry.focus_set()
+            return
+        host, port = parse_target(raw)
+        if ":" not in raw:
+            port_text = self.port_var.get().strip()
+            if port_text:
+                try:
+                    port = int(port_text)
+                except ValueError:
+                    self._set_status("端口必须是数字，默认 5900", error=True)
+                    self.port_entry.focus_set()
+                    return
+        if not host:
+            self._set_status("主机或 IP 地址无效", error=True)
+            self.host_entry.focus_set()
+            return
+        if not 1 <= port <= 65535:
+            self._set_status("端口范围应为 1–65535", error=True)
+            self.port_entry.focus_set()
+            return
+        password = self.pw_var.get()
+        if not password:
+            self._set_status("请输入 VNC 密码", error=True)
+            self.pw_entry.focus_set()
+            return
+        self.host_var.set(host)
+        self.port_var.set(str(port))
+        self._start(host, port, password)
+
+    def _start(self, host, port, password):
+        self._busy = True
+        self._set_status(f"正在连接 {host}:{port} …")
+        self.connect_btn.configure(state="disabled", text="连接中…")
+        threading.Thread(target=self._worker, args=(host, port, password), daemon=True).start()
+        self.root.after(50, self._poll)
+
+    def _worker(self, host, port, password):
+        conn = None
+        try:
+            conn = VNCConnection(host, port)
+            conn.handshake(password)
+            self._queue.put(("ok", host, port, password, conn))
+        except Exception as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self._queue.put(("err", str(exc) or exc.__class__.__name__))
+
+    def _poll(self):
+        if not self._busy:
+            return
+        try:
+            kind, *rest = self._queue.get_nowait()
+        except queue.Empty:
+            self.root.after(50, self._poll)
+            return
+        if kind == "ok":
+            host, port, password, conn = rest
+            if self.remember_var.get() and password:
+                remember_profile(host, port, password)
+            self._busy = False
+            self.conn = conn
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
+            return
+        self._busy = False
+        self.connect_btn.configure(state="normal", text="连接")
+        self._set_status("连接失败：" + rest[0], error=True)
+
+
+def login_and_connect():
+    """无参数启动时先显示登录界面，连接成功后再打开远程桌面窗口。"""
+    try:
+        dlg = LoginWindow()
+    except ModuleNotFoundError as exc:
+        print(f"缺少依赖: {exc}. 请使用带 tkinter 和 Pillow 的 Python（例如 Anaconda）。", file=sys.stderr)
+        return 1
+    conn = dlg.conn
+    if conn is None:
+        return 0
+    print(f"已连接 {conn.host}:{conn.port}  {conn.width}x{conn.height}  \"{conn.name}\"", flush=True)
+    try:
+        VNCViewer(conn)
+    except ModuleNotFoundError as exc:
+        conn.close()
+        print(f"缺少依赖: {exc}. 请使用带 tkinter 和 Pillow 的 Python（例如 Anaconda）。", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="vnc_lite - 免费极简 VNC 客户端")
-    parser.add_argument("target", nargs="?", help="host[:port]，如 192.168.237.170:5900")
+    parser.add_argument("target", nargs="?", help="host[:port]，如 192.168.237.170:5900；省略时显示登录界面")
     parser.add_argument("-p", "--password", help="VNC 密码（最多 8 个 ASCII 字符）")
     parser.add_argument("--probe", action="store_true", help="仅探测 VNC 服务")
     parser.add_argument("--selftest", action="store_true", help="校验内置 DES 实现")
@@ -881,14 +1283,16 @@ def main(argv=None):
 
     if args.selftest:
         return _selftest()
-    if not args.target:
-        parser.print_help()
-        return 2
-    host, port = parse_target(args.target)
-
     if args.probe:
+        if not args.target:
+            parser.print_help()
+            return 2
+        host, port = parse_target(args.target)
         probe(host, port)
         return 0
+    if not args.target:
+        return login_and_connect()
+    host, port = parse_target(args.target)
 
     password = args.password or default_password()
     if password is None:
