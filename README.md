@@ -59,6 +59,32 @@ python vnc_lite.py --selftest
 | `--probe` | 只建立握手探测认证方式后退出，不进入界面 |
 | `--selftest` | 用 DES 标准测试向量校验内置实现 |
 
+## 免安装版（单文件 EXE）
+
+目标机器没有 Python 时，可打包为单个 `vnc-lite.exe`（约 18 MB，无需安装 Python 或任何依赖）：
+
+```powershell
+# 方式一：从 GitHub Releases 下载现成的 vnc-lite.exe（若已发布）
+
+# 方式二：本地自行构建（需要一台装有 Python + tkinter 的 Windows 机器）
+.\build.ps1
+# 或指定带 tkinter 的 Python：
+.\build.ps1 -Python C:\Users\you\anaconda3\python.exe
+```
+
+构建产物位于 `dist\vnc-lite.exe`，可直接复制到任意 Windows 机器双击使用：
+
+```powershell
+.\vnc-lite.exe 192.168.1.50:5900
+.\vnc-lite.exe 192.168.1.50:5900 -p Kylin123
+```
+
+说明：
+
+- `build.ps1` 会在项目目录下创建隔离的 `.venv-build` 环境再调用 PyInstaller，不污染本机 Python；Anaconda 基础环境自带的旧版 `pathlib` 包会阻止 PyInstaller 运行，因此不要直接在 base 环境中打包
+- 单文件 EXE 首次启动需解压运行时到临时目录，会慢 1–2 秒
+- 未做代码签名，首次运行可能被 Windows SmartScreen 提示，选择「仍要运行」即可
+
 ## 服务端配置（以银河麒麟 V10 自带 vino 为例）
 
 麒麟「设置 → 系统 → 远程桌面」开启后，建议用命令行统一配置并重启服务：
@@ -106,6 +132,7 @@ TCP 5900
 ```
 vnc-lite/
 ├── vnc_lite.py       # 全部实现：内置 DES、RFB 客户端、tkinter 界面
+├── build.ps1         # PyInstaller 单文件免安装版构建脚本
 ├── requirements.txt  # Pillow
 ├── LICENSE           # MIT
 └── README.md

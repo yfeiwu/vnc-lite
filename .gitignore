@@ -9,6 +9,8 @@ dist/
 .venv/
 venv/
 env/
+.venv-*/
+*.spec
 
 # Test / tooling artifacts
 .pytest_cache/
