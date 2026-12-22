@@ -104,7 +104,7 @@ python vnc_lite.py --selftest
 | | 适应桌面 | 按远程桌面宽高比把窗口调整为合适大小并居中：本机放得下时为 100% 原尺寸；放不下时等比缩小，完整显示桌面、无滚动条，不会简单最大化 |
 | | － / 百分比 / ＋ | 手动缩放，步进 25%，范围 20%–400%；点击百分比恢复 100% 并显示滚动条 |
 | | 最大化 / 还原 | 切换窗口最大化状态 |
-| | 全屏 / 退出全屏 | 隐藏工具栏沉浸显示；快捷键 `F11` 切换，`Esc` 退出 |
+| | 全屏 / 退出全屏 | 隐藏工具栏沉浸显示；鼠标移到屏幕顶部边缘时工具栏自动吸顶显示，鼠标移开后自动隐藏；快捷键 `F11` 切换，`Esc` 退出 |
 | | 发送指令 ▾ | 向远程发送组合键：Ctrl+Alt+Del、Ctrl+Alt+Backspace、Ctrl+Alt+T、Ctrl+Alt+L、Alt+F2、Super；菜单下方还有「自动同步剪贴板（双向）」开关与「发送本机剪贴板到远程」 |
 | | 关闭 | 断开连接并退出 |
 
@@ -198,7 +198,7 @@ vnc-lite/
 - `--probe`：对银河麒麟 V10 vino 服务实测返回 `RFB 003.007`，认证方式 `18(TLS), 2(VNC password)`
 - 认证链路：错误密码时服务端正确返回认证失败，说明握手与 DES 应答编码正确
 - 画面渲染与输入：已实现，并使用本地模拟 RFB 3.7 服务（1280×800）验证了适应窗口缩放（96%）与工具栏布局；欢迎在真实麒麟环境下实测并提交 issue
-- 顶部工具栏：状态显示、适应窗口、缩放、最大化、全屏、发送指令、关闭均已实现
+- 顶部工具栏：状态显示、适应窗口、缩放、最大化、全屏、发送指令、关闭均已实现；全屏下顶部悬停吸顶显示 / 移开隐藏已用本地模拟服务验证（含下拉菜单展开时保持显示）
 - 登录界面：已用本地模拟 RFB 3.7 服务验证表单校验（空主机、端口非数字/越界、空密码）、连接失败提示与按钮恢复、成功登录后保存连接、已保存连接一键登录、删除记录与密码显示切换
 - ZRLE / 剪贴板 / LED：用本地模拟 RFB 3.8 服务逐像素校验 ZRLE 全部 tile 子模式、CopyRect + Raw 混排、跨矩形复用同一 zlib 流；用真实 Tk 窗口验证状态栏 LED 显示、远程→本机剪贴板、本机→远程 `ClientCutText`、关闭同步与手动推送
 - 真实 vino 实测：对银河麒麟 V10 自带 vino（1920×1200）使用 ZRLE 成功解码并还原完整桌面画面；该机 vino 开启了连接确认框，新连接需在远程桌面点击「接受」（建议按上方配置将 `prompt-enabled` 设为 `false`）；真实 vino 是否发送 LEDState 与剪贴板 UTF-8 行为取决于其版本
@@ -312,7 +312,7 @@ After a successful connection, a status bar and action buttons appear at the top
 | | 适应桌面 (Fit desktop) | Resizes the window to a suitable size for the remote desktop's aspect ratio and centers it: 100% when it fits on screen; otherwise scales down uniformly to show the complete desktop with no scrollbars, never simply maximized |
 | | − / percentage / + | Manual zoom in 25% steps, range 20%–400%; click the percentage to return to 100% with scrollbars |
 | | 最大化 / 还原 (Maximize / Restore) | Toggle window maximized state |
-| | 全屏 / 退出全屏 (Fullscreen / Exit fullscreen) | Immersive view with the toolbar hidden; toggle with `F11`, exit with `Esc` |
+| | 全屏 / 退出全屏 (Fullscreen / Exit fullscreen) | Immersive view with the toolbar hidden; move the pointer to the top edge of the screen to reveal the toolbar docked at the top, and it hides again when the pointer leaves; toggle with `F11`, exit with `Esc` |
 | | 发送指令 ▾ (Send commands) | Send key combinations to the remote: Ctrl+Alt+Del, Ctrl+Alt+Backspace, Ctrl+Alt+T, Ctrl+Alt+L, Alt+F2, Super; the lower part of the menu has an "自动同步剪贴板（双向）" (auto-sync clipboard) toggle and "发送本机剪贴板到远程" (send local clipboard to remote) |
 | | 关闭 (Close) | Disconnect and exit |
 
@@ -406,7 +406,7 @@ vnc-lite/
 - `--probe`: against Kylin V10's vino service returns `RFB 003.007`, security types `18(TLS), 2(VNC password)`
 - Authentication path: a wrong password makes the server return authentication failure, confirming the handshake and DES response encoding
 - Rendering and input: implemented; Fit to window scaling (96%) and toolbar layout verified against a local mock RFB 3.7 server (1280×800); real-device reports from Kylin environments are welcome via issues
-- Top toolbar: status display, Fit to window, zoom, maximize, fullscreen, send commands and close are all implemented
+- Top toolbar: status display, Fit to window, zoom, maximize, fullscreen, send commands and close are all implemented; fullscreen top-edge hover show / hide was verified against a local mock server (including keeping the toolbar visible while the dropdown menu is open)
 - Login window: verified against a local mock RFB 3.7 server — form validation (empty host, non-numeric/out-of-range port, empty password), failure message and button recovery, saving after a successful login, one-click login from saved connections, deleting entries and toggling password visibility
 - ZRLE / clipboard / LED: a local mock RFB 3.8 server verified every ZRLE tile sub-mode pixel-exactly, CopyRect + Raw mixed in one update, and reuse of one zlib stream across rectangles; a real Tk window verified the LED status bar, remote → local clipboard, local → remote `ClientCutText`, disabling sync and manual push
 - Real vino test: decoded a complete desktop framebuffer over ZRLE from Kylin V10's built-in vino (1920×1200). That machine has the vino connection-confirmation dialog enabled, so a new connection needs someone to click "Accept" on the remote desktop (set `prompt-enabled` to `false` as shown above); whether real vino sends LEDState and how it handles UTF-8 clipboard text depends on its version

@@ -569,6 +569,10 @@ class VNCViewer:
         self._clip_seen = 0
         self._clip_known = None
         self._clip_job = None
+        # 全屏时工具栏自动吸顶：鼠标移到屏幕顶部边缘时显示，移开后隐藏
+        self._fs_bar_visible = False
+        self._fs_hover_job = None
+        self._fs_show_edge = 6
 
         disable_local_ime()
         self.root = root = tk.Tk()
@@ -975,12 +979,70 @@ class VNCViewer:
         except Exception:
             pass
         if self.fullscreen:
+            self.bar.place_forget()
             self.bar.grid_remove()
+            self._fs_bar_visible = False
             self.fs_btn.configure(text="退出全屏")
+            self._schedule_fs_hover()
         else:
+            self._stop_fs_hover()
+            self.bar.place_forget()
             self.bar.grid()
+            self._fs_bar_visible = False
             self.fs_btn.configure(text="全屏")
         self.canvas.focus_set()
+
+    # ------------------------------------------------------ 全屏工具栏自动吸顶
+    def _schedule_fs_hover(self):
+        if self._fs_hover_job is None and self.fullscreen:
+            self._fs_hover_job = self.root.after(60, self._fs_hover_tick)
+
+    def _stop_fs_hover(self):
+        if self._fs_hover_job is not None:
+            try:
+                self.root.after_cancel(self._fs_hover_job)
+            except Exception:
+                pass
+            self._fs_hover_job = None
+
+    def _fs_hover_tick(self):
+        self._fs_hover_job = None
+        if not self.fullscreen:
+            return
+        try:
+            self._update_fs_bar()
+        except Exception:
+            pass
+        self._schedule_fs_hover()
+
+    def _fs_menu_open(self):
+        try:
+            return bool(self.menu.winfo_ismapped())
+        except Exception:
+            return False
+
+    def _update_fs_bar(self):
+        px, py = self.root.winfo_pointerxy()
+        rx, ry = self.root.winfo_rootx(), self.root.winfo_rooty()
+        rw = max(1, self.root.winfo_width())
+        bar_h = self.bar.winfo_height() or self.bar.winfo_reqheight() or 38
+        near_top = rx <= px <= rx + rw and ry <= py <= ry + self._fs_show_edge
+        over_bar = self._fs_bar_visible and rx <= px <= rx + rw and ry <= py <= ry + bar_h
+        keep_menu = self._fs_bar_visible and self._fs_menu_open()
+        if near_top or over_bar or keep_menu:
+            if not self._fs_bar_visible:
+                self._show_fs_bar()
+        elif self._fs_bar_visible:
+            self._hide_fs_bar()
+
+    def _show_fs_bar(self):
+        self.bar.place(x=0, y=0, relwidth=1)
+        self.bar.lift()
+        self._fs_bar_visible = True
+
+    def _hide_fs_bar(self):
+        self.bar.place_forget()
+        self._fs_bar_visible = False
 
     def _on_root_configure(self, ev):
         if ev.widget is not self.root:
