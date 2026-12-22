@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""vnc_lite.py - 轻量级免费 VNC 客户端（RFB 3.7 / 3.8，VNC 密码认证，Raw/CopyRect）
+"""vnc_lite.py - 轻量级免费 VNC 客户端（RFB 3.7 / 3.8，VNC 密码认证，ZRLE/CopyRect/Raw）
 
 依赖：Python 3.9+、tkinter、Pillow
 用法：
@@ -20,6 +20,7 @@ import struct
 import sys
 import threading
 import time
+import zlib
 
 # --------------------------------------------------------------------------
 # 纯 Python DES（VNC 认证使用，仅 8 字节密钥，只取密码前 8 个字符）
@@ -136,10 +137,12 @@ class VNCError(RuntimeError):
 
 
 class VNCConnection:
-    RAW, COPYRECT = 0, 1
+    RAW, COPYRECT, ZRLE = 0, 1, 16
+    LED_STATE = -261          # 伪编码：服务端推送 Scroll/Num/Caps 锁定状态
 
-    def __init__(self, host, port=5900, timeout=10):
+    def __init__(self, host, port=5900, timeout=10, zrle=True):
         self.host, self.port = host, port
+        self.want_zrle = zrle
         self.sock = socket.create_connection((host, port), timeout=timeout)
         self.sock.settimeout(timeout)
         self._send_lock = threading.Lock()
@@ -147,6 +150,15 @@ class VNCConnection:
         self.name = ""
         self.fb = bytearray()
         self.pixfmt = None
+        # ZRLE 在整个连接中共用一条 zlib 流
+        self._zdec = zlib.decompressobj()
+        self._zbuf = bytearray()
+        # 剪贴板（ServerCutText）与 LED 状态，读取线程写入，界面线程轮询
+        self.remote_clipboard = None
+        self.clipboard_seq = 0
+        self.led_state = 0
+        self.led_seq = 0
+        self.encoding_stats = {}
 
     # ---- 基础收发 ----
     def _recv(self, n):
@@ -221,7 +233,10 @@ class VNCConnection:
         # 请求服务端按 32bpp little-endian RGBX 输出
         pixfmt = struct.pack(">BBBBHHHBBB3x", 32, 24, 0, 1, 255, 255, 255, 0, 8, 16)
         self._send(b"\x00\x00\x00\x00" + pixfmt)          # SetPixelFormat
-        self._send(struct.pack(">BBHii", 2, 0, 2, 0, 1))  # SetEncodings: Raw, CopyRect
+        # 按偏好从高到低：ZRLE（压缩）> CopyRect（块复制）> Raw（未压缩），LED 状态为伪编码
+        encodings = [self.ZRLE, self.COPYRECT, self.RAW] if self.want_zrle else [self.COPYRECT, self.RAW]
+        encodings.append(self.LED_STATE)
+        self._send(struct.pack(f">BBH{len(encodings)}i", 2, 0, len(encodings), *encodings))
         self.sock.settimeout(3)
 
     # ---- 输入 ----
@@ -233,6 +248,147 @@ class VNCConnection:
 
     def request_update(self, incremental=1):
         self._send(struct.pack(">BBHHHH", 3, incremental, 0, 0, self.width, self.height))
+
+    def cut_text(self, text):
+        """ClientCutText：把本机剪贴板文本以 UTF-8 发送给远程（不支持非文本内容）。"""
+        data = text.encode("utf-8", "replace")
+        self._send(struct.pack(">B3xI", 6, len(data)) + data)
+
+    # ---- ZRLE 解码 ----
+    def _decode_zrle(self, rx, ry, rw, rh):
+        """解码 ZRLE 矩形：64×64 tile，子模式为 Raw/纯色/打包调色板/Plain RLE/调色板 RLE。"""
+        if rx < 0 or ry < 0 or rw < 0 or rh < 0 or rx + rw > self.width or ry + rh > self.height:
+            raise VNCError(f"ZRLE 矩形越界: ({rx},{ry}) {rw}x{rh}")
+        if rw == 0 or rh == 0:
+            return
+        length = struct.unpack(">I", self._recv(4))[0]
+        if length > 64 * 1024 * 1024:
+            raise VNCError(f"ZRLE 数据块异常: {length} 字节")
+        comp = self._recv(length)
+        try:
+            if comp:
+                self._zbuf += self._zdec.decompress(comp)
+        except zlib.error as exc:
+            raise VNCError(f"ZRLE 解压失败: {exc}") from exc
+        data = self._zbuf
+        n = len(data)
+        pos = 0
+
+        def need(k):
+            nonlocal pos
+            end = pos + k
+            if end > n:
+                raise VNCError("ZRLE 数据不完整")
+            chunk = data[pos:end]
+            pos = end
+            return chunk
+
+        def cpixel():
+            nonlocal pos
+            # 32bpp depth 24 little-endian：CPIXEL 为 3 字节 RGB
+            p = pos
+            if p + 3 > n:
+                raise VNCError("ZRLE 数据不完整")
+            pos = p + 3
+            return bytes((data[p], data[p + 1], data[p + 2], 0))
+
+        W = self.width
+        fb = self.fb
+        for ty in range(0, rh, 64):
+            th = min(64, rh - ty)
+            for tx in range(0, rw, 64):
+                tw = min(64, rw - tx)
+                area = tw * th
+                mode = data[pos] if pos < n else -1
+                if mode < 0:
+                    raise VNCError("ZRLE 数据不完整")
+                pos += 1
+                rle = bool(mode & 128)
+                pal_size = mode & 127
+                palette = [cpixel() for _ in range(pal_size)]
+
+                if not rle:
+                    if pal_size == 0:              # 原始像素
+                        raw = need(area * 3)
+                        tile = bytearray(area * 4)
+                        tile[0::4] = raw[0::3]
+                        tile[1::4] = raw[1::3]
+                        tile[2::4] = raw[2::3]
+                    elif pal_size == 1:            # 纯色 tile
+                        tile = palette[0] * area
+                    else:                          # 打包调色板
+                        bpp = 8 if pal_size > 16 else 4 if pal_size > 4 else 2 if pal_size > 2 else 1
+                        per_byte = 8 // bpp
+                        # 预计算 256 种字节对应的像素块，避免逐像素 Python 循环
+                        lut = []
+                        for byte in range(256):
+                            if bpp == 8 and byte >= pal_size:
+                                lut.append(None)
+                                continue
+                            chunk = bytearray()
+                            for i in range(per_byte):
+                                idx = (byte >> (8 - bpp * (i + 1))) & ((1 << bpp) - 1)
+                                if idx >= pal_size:
+                                    chunk = None
+                                    break
+                                chunk += palette[idx]
+                            lut.append(bytes(chunk) if chunk is not None else None)
+                        tile = bytearray()
+                        extend = tile.extend
+                        row_len = tw * 4
+                        nbytes = (tw * bpp + 7) // 8
+                        for _row in range(th):
+                            row_start = len(tile)
+                            for byte in need(nbytes):
+                                chunk = lut[byte]
+                                if chunk is None:
+                                    raise VNCError("ZRLE 调色板索引越界")
+                                extend(chunk)
+                            del tile[row_start + row_len:]
+                elif pal_size == 0:                # Plain RLE
+                    tile = bytearray()
+                    extend = tile.extend
+                    count = 0
+                    while count < area:
+                        pix = cpixel()
+                        run = 1
+                        while True:
+                            b = need(1)[0]
+                            run += b
+                            if b != 255:
+                                break
+                        if count + run > area:
+                            raise VNCError("ZRLE RLE 长度越界")
+                        extend(pix * run)
+                        count += run
+                else:                              # 调色板 RLE
+                    tile = bytearray()
+                    extend = tile.extend
+                    count = 0
+                    while count < area:
+                        idx = need(1)[0]
+                        run = 1
+                        if idx & 128:
+                            while True:
+                                b = need(1)[0]
+                                run += b
+                                if b != 255:
+                                    break
+                        idx &= 127
+                        if idx >= pal_size:
+                            raise VNCError("ZRLE 调色板索引越界")
+                        if count + run > area:
+                            raise VNCError("ZRLE RLE 长度越界")
+                        extend(palette[idx] * run)
+                        count += run
+
+                row_bytes = tw * 4
+                for row in range(th):
+                    dst = ((ry + ty + row) * W + rx + tx) * 4
+                    fb[dst:dst + row_bytes] = tile[row * row_bytes:(row + 1) * row_bytes]
+
+        if pos:
+            del data[:pos]
 
     # ---- 接收循环 ----
     def loop(self, frames, stop_event):
@@ -249,6 +405,7 @@ class VNCConnection:
                 dirty = False
                 for _ in range(nrects):
                     rx, ry, rw, rh, enc = struct.unpack(">HHHHi", self._recv(12))
+                    self.encoding_stats[enc] = self.encoding_stats.get(enc, 0) + 1
                     if enc == self.RAW:
                         data = self._recv(rw * rh * 4)
                         row = rw * 4
@@ -265,6 +422,13 @@ class VNCConnection:
                             dst = ((ry + line) * w + rx) * 4
                             self.fb[dst:dst + row] = rbytes
                         dirty = True
+                    elif enc == self.ZRLE:
+                        self._decode_zrle(rx, ry, rw, rh)
+                        dirty = True
+                    elif enc == self.LED_STATE:
+                        # 伪编码：x=y=0, height=0, width 为锁定状态位掩码（bit0 滚动、bit1 数字、bit2 大写）
+                        self.led_state = rw
+                        self.led_seq += 1
                     else:
                         raise VNCError(f"收到未协商的编码 {enc}")
                 if dirty:
@@ -283,10 +447,17 @@ class VNCConnection:
                 self._recv(ncolors * 6)
             elif msg == 2:  # Bell
                 pass
-            elif msg == 3:  # ServerCutText
+            elif msg == 3:  # ServerCutText：远程剪贴板文本，交给界面线程写入本机剪贴板
                 self._recv(3)
                 length = struct.unpack(">I", self._recv(4))[0]
-                self._recv(length)
+                raw = self._recv(length)
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    text = raw.decode("latin-1")
+                if text != self.remote_clipboard:
+                    self.remote_clipboard = text
+                    self.clipboard_seq += 1
             else:
                 raise VNCError(f"未知的服务端消息类型 {msg}")
 
@@ -392,6 +563,12 @@ class VNCViewer:
         self.stop_event = threading.Event()
         self._redraw_job = None
         self._font = ("Microsoft YaHei UI", 9) if sys.platform == "win32" else None
+        self._disconnected = None
+        self._led_seen = 0
+        self.clipboard_enabled = True
+        self._clip_seen = 0
+        self._clip_known = None
+        self._clip_job = None
 
         disable_local_ime()
         self.root = root = tk.Tk()
@@ -416,6 +593,7 @@ class VNCViewer:
         self.thread = threading.Thread(target=self._reader, daemon=True)
         self.thread.start()
         root.after(10, self._poll)
+        self._clip_job = root.after(250, self._clipboard_tick)
         self.canvas.focus_set()
         root.mainloop()
 
@@ -464,6 +642,11 @@ class VNCViewer:
         self.menu = tk.Menu(self.send_btn, tearoff=0, **self._fk())
         for label, keys in self.COMBOS:
             self.menu.add_command(label=label, command=lambda ks=keys: self._send_combo(ks))
+        self.menu.add_separator()
+        self.clip_var = tk.BooleanVar(value=self.clipboard_enabled)
+        self.menu.add_checkbutton(label="自动同步剪贴板（双向）", variable=self.clip_var,
+                                  command=self._toggle_clipboard)
+        self.menu.add_command(label="发送本机剪贴板到远程", command=self._push_clipboard)
         self.menu.add_separator()
         self.menu.add_command(label="F11 切换全屏 / Esc 退出全屏", state="disabled")
         self.send_btn.configure(menu=self.menu)
@@ -531,12 +714,95 @@ class VNCViewer:
     def _on_disconnect(self, exc):
         if self.stop_event.is_set():
             return
-        self.dot.configure(fg=self.RED)
-        self.status.configure(text=f"已断开 · {exc}")
+        self._disconnected = str(exc)
+        self._render_status()
+
+    def _render_status(self):
+        """状态栏：连接信息 + 远程 Caps/Num/Scroll 锁定状态（服务端推送 LEDState 时显示）。"""
+        if self._disconnected is not None:
+            self.dot.configure(fg=self.RED)
+            self.status.configure(text=f"已断开 · {self._disconnected}")
+            return
+        bits = self.conn.led_state
+        leds = [name for bit, name in ((4, "大写"), (2, "数字"), (1, "滚动")) if bits & bit]
+        text = f"已连接 · {self.conn.host}:{self.conn.port} · {self.fb_w}×{self.fb_h}"
+        if leds:
+            text += " · " + "/".join(leds)
+        self.status.configure(text=text)
+
+    # -------------------------------------------------------------- 剪贴板同步
+    def _clipboard_tick(self):
+        if self.stop_event.is_set():
+            return
+        try:
+            self._sync_clipboard()
+        except Exception:
+            pass
+        if not self.stop_event.is_set():
+            self._clip_job = self.root.after(250, self._clipboard_tick)
+
+    def _sync_clipboard(self):
+        conn = self.conn
+        if not self.clipboard_enabled:
+            return
+        if conn.clipboard_seq != self._clip_seen:
+            self._clip_seen = conn.clipboard_seq
+            text = conn.remote_clipboard or ""
+            if text != self._clip_known:
+                self._clip_known = text
+                try:
+                    self.root.clipboard_clear()
+                    if text:
+                        self.root.clipboard_append(text)
+                    self.root.update_idletasks()
+                except Exception:
+                    pass
+        if self._clip_known is None:
+            # 首次只记录本机现有剪贴板，不主动覆盖远程剪贴板
+            try:
+                self._clip_known = self.root.clipboard_get() or ""
+            except Exception:
+                self._clip_known = ""
+        try:
+            local = self.root.clipboard_get()
+        except Exception:
+            local = ""
+        if local and local != self._clip_known:
+            self._clip_known = local
+            try:
+                conn.cut_text(local)
+            except OSError:
+                pass
+
+    def _toggle_clipboard(self):
+        self.clipboard_enabled = bool(self.clip_var.get())
+        self.canvas.focus_set()
+
+    def _push_clipboard(self):
+        try:
+            text = self.root.clipboard_get()
+        except Exception:
+            text = ""
+        if not text:
+            try:
+                self.root.bell()
+            except Exception:
+                pass
+            self.canvas.focus_set()
+            return
+        self._clip_known = text
+        try:
+            self.conn.cut_text(text)
+        except OSError:
+            pass
+        self.canvas.focus_set()
 
     def _poll(self):
         if self.stop_event.is_set():
             return
+        if self.conn.led_seq != self._led_seen:
+            self._led_seen = self.conn.led_seq
+            self._render_status()
         try:
             fb = self.frames.get_nowait()
         except queue.Empty:
